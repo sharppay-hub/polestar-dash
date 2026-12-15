@@ -5,7 +5,7 @@ fn main() -> eframe::Result {
     env_logger::init();
     let data_dir = dirs::config_dir().unwrap_or_else(|| ".".into()).join("polestar-dash");
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([420.0, 860.0]),
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([420.0, std::env::var("PD_H").ok().and_then(|v| v.parse().ok()).unwrap_or(860.0)]),
         ..Default::default()
     };
     eframe::run_native(

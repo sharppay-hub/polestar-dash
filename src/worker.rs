@@ -32,6 +32,7 @@ struct Worker {
     tokens: Option<Tokens>,
     session: Option<Session>,
     vehicle: Option<Vehicle>,
+    car_count: usize,
     tx: Sender<Event>,
     repaint: Box<dyn Fn() + Send>,
     /// Last progress message, so a timeout or crash can say where it happened.
@@ -54,6 +55,7 @@ pub fn spawn(store_dir: PathBuf, tx: Sender<Event>, rx: Receiver<Command>, repai
             tokens: None,
             session: None,
             vehicle: None,
+            car_count: 0,
             tx,
             repaint,
             step: Arc::new(Mutex::new(String::new())),
@@ -144,6 +146,7 @@ impl Worker {
         self.session = None;
         self.vehicle = None;
         let _ = std::fs::remove_file(&self.store);
+        let _ = std::fs::remove_file(self.store.with_file_name("vin.txt"));
         self.send(Event::NeedLogin(reason));
     }
 
@@ -179,25 +182,60 @@ impl Worker {
             self.session = Some(Session::connect(&t).await?);
         }
         let s = self.session.as_ref().unwrap();
-        if self.vehicle.is_none() {
-            self.busy("Loading the cars on your account…");
-            let cars = s.vehicles(&t).await?;
-            // Prefer a Polestar 3 if the account has several cars.
-            let car = cars
-                .iter()
-                .find(|c| c.model.contains('3'))
-                .or(cars.first())
-                .cloned()
-                .ok_or_else(|| Error::Api("No cars found on this Polestar ID".into()))?;
-            self.vehicle = Some(car);
+        let vin_file = self.store.with_file_name("vin.txt");
+
+        // Fast path: the car that worked last time.
+        if let Some(v) = self.vehicle.clone() {
+            self.busy("Reading battery and tires…");
+            match s.vitals(&t, &v.vin).await {
+                Ok(vitals) => return Ok(self.deliver(v, vitals)),
+                Err(Error::Api(msg)) if msg.contains("gRPC 7") => self.vehicle = None, // re-pick below
+                Err(e) => return Err(e),
+            }
         }
-        let v = self.vehicle.clone().unwrap();
-        self.busy("Reading battery and tires…");
-        let s = self.session.as_ref().unwrap();
-        let vitals = s.vitals(&t, &v.vin).await?;
+
+        self.busy("Loading the cars on your account…");
+        let mut cars = s.vehicles(&t).await?;
+        if cars.is_empty() {
+            return Err(Error::Api("No cars found on this Polestar ID".into()));
+        }
+        self.car_count = cars.len();
+        // Try order: the remembered car, then any Polestar 3, then newest model year first.
+        let remembered = std::fs::read_to_string(&vin_file).unwrap_or_default();
+        cars.sort_by_key(|c| {
+            let year: i64 = c.model_year.as_deref().and_then(|y| y.parse().ok()).unwrap_or(0);
+            (c.vin != remembered.trim(), !c.model.contains('3'), -year)
+        });
+
+        let mut denied: Vec<String> = Vec::new();
+        for (i, car) in cars.iter().enumerate() {
+            let tail: String = car.vin.chars().skip(car.vin.chars().count().saturating_sub(6)).collect();
+            let label = format!("{} {} (VIN …{tail})", car.model, car.model_year.clone().unwrap_or_default());
+            self.busy(&format!("Reading battery and tires: car {} of {}…", i + 1, cars.len()));
+            match s.vitals(&t, &car.vin).await {
+                Ok(vitals) => {
+                    let _ = std::fs::write(&vin_file, &car.vin);
+                    self.vehicle = Some(car.clone());
+                    return Ok(self.deliver(car.clone(), vitals));
+                }
+                Err(Error::Api(msg)) if msg.contains("gRPC 7") => {
+                    log::warn!("{label}: {msg}");
+                    let privacy = s.privacy_summary(&t, &car.vin).await;
+                    denied.push(format!("{label}: permission denied. {privacy}"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Api(format!(
+            "Polestar refused data for every car on this account ({}):\n{}",
+            cars.len(),
+            denied.join("\n")
+        )))
+    }
+
+    fn deliver(&self, vehicle: Vehicle, vitals: Vitals) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.send(Event::Data { vehicle: v, vitals, fetched_unix: now });
-        Ok(())
+        self.send(Event::Data { vehicle, vitals, fetched_unix: now });
     }
 
     async fn refresh(&mut self) {

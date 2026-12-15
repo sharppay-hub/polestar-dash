@@ -165,7 +165,10 @@ impl Session {
         let c3 = d.c3.ok_or_else(|| Error::Api("Discovery response missing c3".into()))?;
         let host = c3.grpc_host.ok_or_else(|| Error::Api("Discovery response missing host".into()))?;
         let port = c3.grpc_port.unwrap_or(443);
-        Ok(Session { http, grpc, grpc_base: format!("https://{host}:{port}") })
+        // Leave out ":443" so the :authority header is just the host name, like the official app.
+        let grpc_base = if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") };
+        log::info!("gRPC host: {grpc_base}");
+        Ok(Session { http, grpc, grpc_base })
     }
 
     pub async fn vehicles(&self, tokens: &Tokens) -> Result<Vec<Vehicle>, Error> {
@@ -238,15 +241,18 @@ impl Session {
         if let Some(status) = r.headers().get("grpc-status").and_then(|v| v.to_str().ok()) {
             if status != "0" {
                 let m = r.headers().get("grpc-message").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                return Err(match status {
-                    "16" => Error::NeedLogin,
-                    "12" => Error::Api(format!("{method}: not supported for this car")),
-                    _ => Error::Api(format!("{method}: gRPC status {status} {m}")),
-                });
+                let name = method.rsplit('/').next().unwrap_or(method);
+                return Err(Error::Api(match status {
+                    "16" => format!("{name}: server refused the sign-in token (gRPC 16) {m}"),
+                    "7" => format!("{name}: permission denied (gRPC 7) {m}"),
+                    "12" => format!("{name}: not supported for this car (gRPC 12) {m}"),
+                    _ => format!("{name}: gRPC status {status} {m}"),
+                }));
             }
         }
         if !r.status().is_success() {
-            return Err(Error::Api(format!("{method}: HTTP {}", r.status())));
+            let name = method.rsplit('/').next().unwrap_or(method);
+            return Err(Error::Api(format!("{name}: HTTP {}", r.status())));
         }
 
         // Read until one complete length-prefixed message is buffered.
@@ -317,11 +323,8 @@ impl Session {
     /// Battery + health together. One failing doesn't hide the other.
     pub async fn vitals(&self, tokens: &Tokens, vin: &str) -> Result<Vitals, Error> {
         let (b, h) = tokio::join!(self.battery(tokens, vin), self.health(tokens, vin));
-        if matches!(b, Err(Error::NeedLogin)) || matches!(h, Err(Error::NeedLogin)) {
-            return Err(Error::NeedLogin);
-        }
-        if let (Err(e), Err(_)) = (&b, &h) {
-            return Err(Error::Api(e.to_string()));
+        if let (Err(eb), Err(eh)) = (&b, &h) {
+            return Err(Error::Api(format!("{eb} | {eh}")));
         }
         if let Err(e) = &b {
             log::warn!("battery: {e}");

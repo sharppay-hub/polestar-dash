@@ -1,0 +1,71 @@
+[package]
+name = "polestar-dash"
+version = "0.1.0"
+edition = "2021"
+description = "Unofficial Polestar 3 vitals dashboard for Android, written in Rust"
+license = "MIT"
+
+[lib]
+# cdylib -> libpolestar_dash.so for the Android APK, rlib -> desktop binary.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "polestar-dash"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+log = "0.4"
+# 0.12 + bundled webpki roots: works on Android with no Java/JNI setup.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "cookies", "json", "http2"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+regex = "1"
+html-escape = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+android_logger = "0.15"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+env_logger = "0.11"
+dirs = "6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# ---------- Android packaging (cargo-apk) ----------
+[package.metadata.android]
+package = "com.wayneblades.polestardash"
+apk_name = "PolestarDash"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "Polestar Dash"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|screenSize|keyboardHidden|keyboard"
+orientation = "portrait"
+exported = true
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]

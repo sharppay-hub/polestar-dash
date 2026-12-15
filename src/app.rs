@@ -125,11 +125,12 @@ impl DashApp {
                     self.screen = Screen::Dashboard;
                 }
                 Event::Error(e) => {
+                    // Signed in but the data read failed: show the dashboard with the error
+                    // (Refresh and Sign out stay available) instead of the sign-in form.
                     self.busy = None;
                     self.error = Some(e);
-                    if matches!(self.screen, Screen::Starting) {
-                        self.screen = Screen::Dashboard;
-                    }
+                    self.password.clear();
+                    self.screen = Screen::Dashboard;
                 }
             }
         }

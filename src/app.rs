@@ -11,6 +11,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::api::{LowVoltWarning, TyreWarning, Vehicle, Vitals};
+use crate::history::{self, Sample};
 use crate::worker::{self, Command, Event};
 
 // ---- Palette: midnight + electric accents ----
@@ -40,12 +41,14 @@ struct Settings {
     /// Cold-pressure targets from the door-pillar label.
     front_target_psi: f64,
     rear_target_psi: f64,
+    /// Usable battery size, used to turn charge-% drops into kWh.
+    battery_kwh: f64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // 39 psi front and rear is the US Polestar 3 figure for 20" and 21" wheels.
-        Self { psi: true, miles: true, low_battery_pct: 20.0, front_target_psi: 39.0, rear_target_psi: 39.0 }
+        Self { psi: true, miles: true, low_battery_pct: 20.0, front_target_psi: 39.0, rear_target_psi: 39.0, battery_kwh: 107.0 }
     }
 }
 
@@ -70,6 +73,14 @@ pub struct DashApp {
     show_settings: bool,
     top_inset: f32,
     car_img: Option<TextureHandle>,
+    data_dir: PathBuf,
+    history: Vec<Sample>,
+    tab: usize,
+    /// 0 = distance, 1 = energy, 2 = efficiency
+    metric: usize,
+    /// Time the current page/metric appeared, drives the entry animations.
+    anim_t0: f64,
+    selected_day: Option<usize>,
     #[cfg(target_os = "android")]
     android: Option<winit::platform::android::activity::AndroidApp>,
     #[cfg(target_os = "android")]
@@ -108,6 +119,7 @@ impl DashApp {
         worker::spawn(data_dir.clone(), ev_tx, cmd_rx, Box::new(move || repaint_ctx.request_repaint()));
 
         let settings_path = data_dir.join("settings.json");
+        let _ = std::fs::create_dir_all(&data_dir);
         let settings = std::fs::read(&settings_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -128,6 +140,12 @@ impl DashApp {
             show_settings: false,
             top_inset,
             car_img,
+            history: history::load(&data_dir),
+            data_dir,
+            tab: std::env::var("PD_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            metric: 0,
+            anim_t0: 0.0,
+            selected_day: None,
             #[cfg(target_os = "android")]
             android: None,
             #[cfg(target_os = "android")]
@@ -161,6 +179,7 @@ impl DashApp {
                     self.error = None;
                     self.password.clear();
                     self.data = Some((vehicle, vitals, fetched_unix));
+                    self.history = history::load(&self.data_dir);
                     self.screen = Screen::Dashboard;
                 }
                 Event::Error(e) => {
@@ -603,6 +622,22 @@ impl DashApp {
             self.settings_ui(ui);
         }
 
+        let t = ui.ctx().input(|i| i.time);
+        if self.anim_t0 == 0.0 {
+            self.anim_t0 = t;
+        }
+        if let Some(new_tab) = tab_bar(ui, self.tab, &["Vitals", "Consumption"]) {
+            if new_tab != self.tab {
+                self.tab = new_tab;
+                self.anim_t0 = t;
+                self.selected_day = None;
+            }
+        }
+        if self.tab == 1 {
+            self.consumption_ui(ui);
+            return;
+        }
+
         let Some((_, vitals, _)) = self.data.clone() else { return };
         let s = self.settings.clone();
         let target = |i: usize| if i < 2 { s.front_target_psi } else { s.rear_target_psi };
@@ -774,6 +809,10 @@ impl DashApp {
             changed |= ui
                 .add(egui::Slider::new(&mut self.settings.rear_target_psi, 30.0..=50.0).step_by(1.0).text("rear psi"))
                 .changed();
+            ui.label(RichText::new("Usable battery size (for consumption from charge %)").color(MUTED));
+            changed |= ui
+                .add(egui::Slider::new(&mut self.settings.battery_kwh, 60.0..=120.0).step_by(1.0).suffix(" kWh"))
+                .changed();
             ui.add_space(6.0);
             if ui.button("Sign out").clicked() {
                 let _ = self.tx.send(Command::Logout);
@@ -783,5 +822,351 @@ impl DashApp {
         if changed {
             self.save_settings();
         }
+    }
+}
+
+// ================= Consumption page =================
+
+fn ease_out(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
+/// Segmented control with a sliding highlight. Returns the tapped index.
+fn tab_bar(ui: &mut egui::Ui, current: usize, labels: &[&str]) -> Option<usize> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(23), Color32::from_rgb(0x11, 0x16, 0x21));
+    p.rect_stroke(rect, CornerRadius::same(23), Stroke::new(1.0, CARD_EDGE), StrokeKind::Inside);
+    let w = rect.width() / labels.len() as f32;
+    let x = ui.ctx().animate_value_with_time(egui::Id::unique("tab_slider"), current as f32 * w, 0.25);
+    let pill = Rect::from_min_size(rect.min + Vec2::new(x + 4.0, 4.0), Vec2::new(w - 8.0, rect.height() - 8.0));
+    p.rect_filled(pill, CornerRadius::same(19), VIOLET.gamma_multiply(0.85));
+    for (i, l) in labels.iter().enumerate() {
+        let c = Pos2::new(rect.left() + w * (i as f32 + 0.5), rect.center().y);
+        let col = if i == current { Color32::WHITE } else { MUTED };
+        p.text(c, Align2::CENTER_CENTER, *l, FontId::proportional(15.0), col);
+    }
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            return Some((((pos.x - rect.left()) / w) as usize).min(labels.len() - 1));
+        }
+    }
+    None
+}
+
+/// Colour for an efficiency value in kWh/100 km (lower is better).
+fn eff_colour(kwh_100km: f64) -> Color32 {
+    if kwh_100km < 19.0 {
+        GREEN
+    } else if kwh_100km < 24.0 {
+        CYAN
+    } else if kwh_100km < 29.0 {
+        AMBER
+    } else {
+        RED
+    }
+}
+
+/// Animated ring showing efficiency since the last charge.
+fn efficiency_ring(ui: &mut egui::Ui, value_shown: f32, frac: f32, col: Color32, unit: &str, sub: &str) {
+    let w = ui.available_width().min(260.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), w), Sense::hover());
+    let p = ui.painter_at(rect);
+    let c = rect.center();
+    let r = w * 0.40;
+    let thick = w * 0.06;
+    let seg = 100;
+    let start = -PI / 2.0;
+    let pts: Vec<Pos2> = (0..=seg).map(|i| c + Vec2::angled(start + i as f32 / seg as f32 * 2.0 * PI) * r).collect();
+    p.add(egui::Shape::line(pts, Stroke::new(thick, TRACK)));
+    let n = (seg as f32 * frac.clamp(0.0, 1.0)) as usize;
+    for i in 0..n {
+        let a0 = start + i as f32 / seg as f32 * 2.0 * PI;
+        let a1 = start + (i + 1) as f32 / seg as f32 * 2.0 * PI;
+        let colr = lerp_color(VIOLET, col, i as f32 / seg as f32 / frac.max(0.01));
+        p.line_segment([c + Vec2::angled(a0) * r, c + Vec2::angled(a1) * r], Stroke::new(thick, colr));
+    }
+    if n > 0 {
+        let tip = c + Vec2::angled(start + frac * 2.0 * PI) * r;
+        p.circle_filled(tip, thick * 1.1, col.gamma_multiply(0.25));
+        p.circle_filled(tip, thick / 2.0, col);
+        p.circle_filled(c + Vec2::angled(start) * r, thick / 2.0, VIOLET);
+    }
+    // soft inner glow
+    p.circle_filled(c, r * 0.78, col.gamma_multiply(0.05));
+    p.text(c - Vec2::new(0.0, w * 0.05), Align2::CENTER_CENTER, format!("{value_shown:.1}"), FontId::proportional(w * 0.2), TEXT);
+    p.text(c + Vec2::new(0.0, w * 0.09), Align2::CENTER_CENTER, unit, FontId::proportional(w * 0.06), MUTED);
+    p.text(c + Vec2::new(0.0, w * 0.17), Align2::CENTER_CENTER, sub, FontId::proportional(w * 0.055), col);
+}
+
+/// One small stat tile: label, animated value, unit.
+fn stat_tile(ui: &mut egui::Ui, label: &str, value: String, unit: &str, col: Color32) {
+    Frame::new()
+        .fill(Color32::from_rgb(0x1a, 0x21, 0x30))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(10, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(label).color(MUTED).size(12.0));
+                ui.label(RichText::new(value).color(col).size(22.0).strong());
+                ui.label(RichText::new(unit).color(MUTED).size(11.5));
+            });
+        });
+}
+
+/// Small rounded chips for picking the chart metric.
+fn metric_picker(ui: &mut egui::Ui, current: usize, labels: &[&str]) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        for (i, l) in labels.iter().enumerate() {
+            let sel = i == current;
+            let btn = egui::Button::new(RichText::new(*l).size(14.0).color(if sel { Color32::WHITE } else { MUTED }))
+                .fill(if sel { VIOLET.gamma_multiply(0.85) } else { Color32::from_rgb(0x1a, 0x21, 0x30) })
+                .corner_radius(CornerRadius::same(18));
+            if ui.add(btn).clicked() {
+                picked = Some(i);
+            }
+        }
+    });
+    picked
+}
+
+/// Animated daily chart: bars (distance/energy) or a line with area (efficiency).
+/// `values[i]` is day i+1; `None` = no data. Returns a newly tapped day index.
+#[allow(clippy::too_many_arguments)]
+fn month_chart(
+    ui: &mut egui::Ui,
+    values: &[Option<f64>],
+    today: usize,
+    progress: f32,
+    line: bool,
+    col: Color32,
+    fmt: &dyn Fn(f64) -> String,
+    selected: Option<usize>,
+) -> Option<usize> {
+    let w = ui.available_width();
+    let h = 230.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let p = ui.painter_at(rect);
+    let plot = Rect::from_min_max(rect.min + Vec2::new(34.0, 26.0), rect.max - Vec2::new(4.0, 22.0));
+    let n = values.len().max(1);
+    let max = values.iter().flatten().cloned().fold(0.0_f64, f64::max);
+    let top = if max <= 0.0 { 1.0 } else { nice_ceiling(max) };
+
+    // grid + y labels
+    for k in 0..=3 {
+        let v = top * k as f64 / 3.0;
+        let y = plot.bottom() - plot.height() * k as f32 / 3.0;
+        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, CARD_EDGE));
+        p.text(Pos2::new(plot.left() - 6.0, y), Align2::RIGHT_CENTER, fmt(v), FontId::proportional(10.5), MUTED);
+    }
+    // x labels
+    for d in [1usize, 8, 15, 22, n] {
+        if d <= n {
+            let x = plot.left() + plot.width() * (d as f32 - 0.5) / n as f32;
+            p.text(Pos2::new(x, plot.bottom() + 6.0), Align2::CENTER_TOP, d.to_string(), FontId::proportional(10.5), MUTED);
+        }
+    }
+
+    let slot = plot.width() / n as f32;
+    let y_of = |v: f64, i: usize| {
+        // staggered growth: later days start a little later
+        let local = ease_out((progress * 1.6 - i as f32 / n as f32 * 0.6).clamp(0.0, 1.0));
+        plot.bottom() - plot.height() * (v / top) as f32 * local
+    };
+
+    if line {
+        let pts: Vec<(usize, Pos2)> = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.map(|v| (i, Pos2::new(plot.left() + slot * (i as f32 + 0.5), y_of(v, i)))))
+            .collect();
+        if pts.len() >= 2 {
+            // area
+            for w2 in pts.windows(2) {
+                let (a, b) = (w2[0].1, w2[1].1);
+                let mesh_col = col.gamma_multiply(0.14);
+                p.add(egui::Shape::convex_polygon(
+                    vec![a, b, Pos2::new(b.x, plot.bottom()), Pos2::new(a.x, plot.bottom())],
+                    mesh_col,
+                    Stroke::NONE,
+                ));
+            }
+            p.add(egui::Shape::line(pts.iter().map(|x| x.1).collect(), Stroke::new(3.0, col)));
+        }
+        for (i, pt) in &pts {
+            let r = if Some(*i) == selected { 6.0 } else { 3.5 };
+            p.circle_filled(*pt, r, if *i + 1 == today { CYAN } else { col });
+        }
+    } else {
+        for (i, v) in values.iter().enumerate() {
+            let x0 = plot.left() + slot * i as f32 + slot * 0.18;
+            let x1 = plot.left() + slot * (i as f32 + 1.0) - slot * 0.18;
+            if i + 1 > today {
+                // days still to come: faint placeholders
+                p.rect_filled(Rect::from_min_max(Pos2::new(x0, plot.bottom() - 3.0), Pos2::new(x1, plot.bottom())), 1.5, TRACK);
+                continue;
+            }
+            let Some(v) = v.filter(|v| *v > 0.0) else { continue };
+            let y = y_of(v, i);
+            let bar = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, plot.bottom()));
+            let is_today = i + 1 == today;
+            let is_sel = Some(i) == selected;
+            let base = if is_today { CYAN } else { col };
+            if is_today || is_sel {
+                p.rect_filled(bar.expand(2.5), CornerRadius::same(5), base.gamma_multiply(0.25));
+            }
+            let cr = CornerRadius { nw: 4, ne: 4, sw: 1, se: 1 };
+            p.rect_filled(bar, cr, base.gamma_multiply(0.75));
+            // bright cap for a two-tone, glossy look
+            let cap = Rect::from_min_max(bar.min, Pos2::new(bar.max.x, (bar.min.y + 5.0).min(bar.max.y)));
+            p.rect_filled(cap, cr, base);
+        }
+    }
+
+    // tooltip for the selected day
+    if let Some(i) = selected {
+        if let Some(Some(v)) = values.get(i) {
+            let x = plot.left() + slot * (i as f32 + 0.5);
+            let txt = format!("Day {}: {}", i + 1, fmt(*v));
+            let g = p.layout_no_wrap(txt, FontId::proportional(13.0), TEXT);
+            let bw = g.size().x + 18.0;
+            let bx = (x - bw / 2.0).clamp(rect.left(), rect.right() - bw);
+            let tip = Rect::from_min_size(Pos2::new(bx, rect.top()), Vec2::new(bw, 22.0));
+            p.rect_filled(tip, CornerRadius::same(11), Color32::from_rgb(0x26, 0x2f, 0x44));
+            p.galley(tip.center() - g.size() / 2.0, g, TEXT);
+        }
+    }
+
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if plot.x_range().contains(pos.x) {
+                let i = ((pos.x - plot.left()) / slot) as usize;
+                return Some(i.min(n - 1));
+            }
+        }
+    }
+    None
+}
+
+/// Rounds up to a tidy axis maximum (1, 2, 2.5, 5 × 10^k).
+fn nice_ceiling(v: f64) -> f64 {
+    let mag = 10f64.powf(v.log10().floor());
+    for m in [1.0, 2.0, 2.5, 5.0, 10.0] {
+        if v <= m * mag {
+            return m * mag;
+        }
+    }
+    10.0 * mag
+}
+
+impl DashApp {
+    fn consumption_ui(&mut self, ui: &mut egui::Ui) {
+        let s = self.settings.clone();
+        let now = ui.ctx().input(|i| i.time);
+        let progress = ((now - self.anim_t0) / 0.9) as f32;
+        if progress < 1.6 {
+            ui.ctx().request_repaint();
+        }
+        let p = ease_out(progress);
+        let km_to = |km: f64| if s.miles { km * 0.621371 } else { km };
+        let dist_unit = if s.miles { "mi" } else { "km" };
+        // efficiency in the display unit (kWh/100 mi or kWh/100 km)
+        let eff_to = |k100km: f64| if s.miles { k100km * 1.609344 } else { k100km };
+        let eff_unit = if s.miles { "kWh/100 mi" } else { "kWh/100 km" };
+
+        let battery = self.data.as_ref().and_then(|(_, v, _)| v.battery.clone());
+        let since = history::since_last_charge(&self.history, s.battery_kwh);
+
+        // ---- Since last charge ----
+        card(ui, "Since last charge", |ui| {
+            let car_eff = battery.as_ref().and_then(|b| b.avg_since_charge);
+            let calc_eff = since.as_ref().filter(|x| x.km >= 2.0 && x.kwh > 0.0).map(|x| x.kwh / x.km * 100.0);
+            match car_eff.or(calc_eff) {
+                Some(e100) => {
+                    let col = eff_colour(e100);
+                    let shown = eff_to(e100) as f32 * p;
+                    // ring full at 40 kWh/100 km (≈64 kWh/100 mi)
+                    let frac = (e100 / 40.0) as f32 * p;
+                    let per_kwh = if s.miles { 100.0 / eff_to(e100) } else { 100.0 / e100 };
+                    let sub = format!("≈ {per_kwh:.1} {dist_unit}/kWh");
+                    efficiency_ring(ui, shown, frac, col, eff_unit, &sub);
+                    let src = if car_eff.is_some() { "average from the car" } else { "worked out by this app" };
+                    ui.vertical_centered(|ui| ui.label(RichText::new(src).color(MUTED).size(12.0)));
+                }
+                None => {
+                    ui.label(RichText::new("No efficiency figure yet. It appears after some driving since the last charge.").color(MUTED));
+                }
+            }
+            if let Some(x) = &since {
+                ui.columns(3, |c| {
+                    stat_tile(&mut c[0], "Distance", format!("{:.0}", km_to(x.km) * p as f64), dist_unit, TEXT);
+                    stat_tile(&mut c[1], "Energy", format!("{:.1}", x.kwh * p as f64), "kWh", CYAN);
+                    stat_tile(&mut c[2], "Battery", format!("{:.0}", x.pct_used * p as f64), "% used", VIOLET);
+                });
+                if let Some(when) = chrono::TimeZone::timestamp_opt(&chrono::Local, x.since_t, 0).single() {
+                    ui.label(RichText::new(format!("Since {}", when.format("%a %b %-d, %-I:%M %p"))).color(MUTED).size(12.0));
+                }
+            }
+        });
+
+        // ---- This month ----
+        let unix_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let month = history::this_month(&self.history, s.battery_kwh, unix_now);
+        card(ui, &month.name(), |ui| {
+            if let Some(m) = metric_picker(ui, self.metric, &["Distance", "Energy", "Efficiency"]) {
+                if m != self.metric {
+                    self.metric = m;
+                    self.anim_t0 = now;
+                    self.selected_day = None;
+                }
+            }
+            let (values, col, line): (Vec<Option<f64>>, Color32, bool) = match self.metric {
+                0 => (month.days.iter().map(|d| Some(km_to(d.km))).collect(), VIOLET, false),
+                1 => (month.days.iter().map(|d| Some(d.kwh)).collect(), CYAN, false),
+                _ => (month.days.iter().map(|d| d.kwh_per_100km().map(eff_to)).collect(), GREEN, true),
+            };
+            let metric = self.metric;
+            let fmt = move |v: f64| match metric {
+                0 => format!("{v:.0}"),
+                1 => format!("{v:.0}"),
+                _ => format!("{v:.0}"),
+            };
+            let unit_label = match metric {
+                0 => dist_unit.to_string(),
+                1 => "kWh".to_string(),
+                _ => eff_unit.to_string(),
+            };
+            ui.label(RichText::new(format!("Per day, {unit_label}. Tap a day for its value.")).color(MUTED).size(12.0));
+            if let Some(d) = month_chart(ui, &values, month.today as usize, progress, line, col, &fmt, self.selected_day) {
+                self.selected_day = if self.selected_day == Some(d) { None } else { Some(d) };
+            }
+
+            let tot = month.total();
+            let avg = (tot.km >= 1.0 && tot.kwh > 0.0).then(|| eff_to(tot.kwh / tot.km * 100.0));
+            ui.columns(3, |c| {
+                stat_tile(&mut c[0], "Month distance", format!("{:.0}", km_to(tot.km) * p as f64), dist_unit, TEXT);
+                stat_tile(&mut c[1], "Month energy", format!("{:.0}", tot.kwh * p as f64), "kWh", CYAN);
+                stat_tile(
+                    &mut c[2],
+                    "Average",
+                    avg.map(|a| format!("{:.1}", a * p as f64)).unwrap_or("–".into()),
+                    eff_unit,
+                    avg.map(|a| eff_colour(if s.miles { a / 1.609344 } else { a })).unwrap_or(MUTED),
+                );
+            });
+        });
+
+        ui.label(
+            RichText::new(
+                "Polestar doesn't share trip history, so this app builds its own from each update (odometer and charge %). \
+                 Days are filled in when the app is opened or refreshes; energy is estimated from the charge used, \
+                 so it includes standby drain and excludes energy put back by charging.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
     }
 }

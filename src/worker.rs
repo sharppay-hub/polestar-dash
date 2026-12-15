@@ -62,6 +62,7 @@ pub fn spawn(store_dir: PathBuf, tx: Sender<Event>, rx: Receiver<Command>, repai
         };
         w.tokens = w.load();
         if std::env::var_os("POLESTAR_DEMO").is_some() {
+            demo_history(&store_dir);
             w.send(demo());
         } else if w.tokens.is_some() {
             w.run(&rt, Command::Refresh);
@@ -235,6 +236,21 @@ impl Worker {
 
     fn deliver(&self, vehicle: Vehicle, vitals: Vitals) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // Save a sample for the consumption history.
+        if let Some(dir) = self.store.parent() {
+            let b = vitals.battery.as_ref();
+            if vitals.odometer_km.is_some() || b.and_then(|b| b.charge_pct).is_some() {
+                crate::history::append(
+                    dir,
+                    crate::history::Sample {
+                        t: now as i64,
+                        odo_km: vitals.odometer_km,
+                        soc: b.and_then(|b| b.charge_pct),
+                        charging: b.map(|b| b.charging_status == Some(1)).unwrap_or(false),
+                    },
+                );
+            }
+        }
         self.send(Event::Data { vehicle, vitals, fetched_unix: now });
     }
 
@@ -282,6 +298,8 @@ fn demo() -> Event {
                 minutes_to_full: Some(95),
                 power_watts: Some(11000),
                 updated_unix: Some(now as i64 - 240),
+                avg_consumption: Some(21.4),
+                avg_since_charge: Some(20.6),
             }),
             health: Some(Health {
                 low_voltage: LowVoltWarning::TooLow,
@@ -292,7 +310,41 @@ fn demo() -> Event {
                 brake_fluid_low: false,
                 updated_unix: Some(now as i64 - 3700),
             }),
+            odometer_km: Some(18_650.0),
         },
         fetched_unix: now,
     }
+}
+
+/// Writes a fake month of samples for demo mode (only if no history exists yet).
+fn demo_history(dir: &std::path::Path) {
+    use crate::history::Sample;
+    if !crate::history::load(dir).is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut odo = 17_200.0;
+    let mut soc: f64 = 90.0;
+    let mut t = now - 40 * 86_400;
+    let mut seed: u64 = 7;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f64) / (u32::MAX as f64 / 2.0)
+    };
+    let mut lines = String::new();
+    while t < now - 3600 {
+        let km = 15.0 + rnd() * 70.0 * if rnd() > 0.8 { 2.5 } else { 1.0 };
+        let eff = 19.0 + rnd() * 9.0; // kWh/100 km
+        odo += km;
+        soc -= km * eff / 100.0 / 107.0 * 100.0;
+        let mut s = Sample { t, odo_km: Some(odo), soc: Some(soc), charging: false };
+        lines += &(serde_json::to_string(&s).unwrap() + "\n");
+        if soc < 35.0 {
+            soc = 90.0;
+            s = Sample { t: t + 4 * 3600, odo_km: Some(odo), soc: Some(soc), charging: false };
+            lines += &(serde_json::to_string(&s).unwrap() + "\n");
+        }
+        t += 86_400;
+    }
+    let _ = std::fs::write(dir.join("history.jsonl"), lines);
 }

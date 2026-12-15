@@ -1,5 +1,6 @@
 pub mod api;
 pub mod app;
+pub mod history;
 pub mod worker;
 
 pub use app::DashApp;

@@ -22,6 +22,7 @@ const APP_UA: &str = "PolestarApp/5.11.0b1111 Android/14";
 
 const BATTERY_SVC: &str = "/services.vehiclestates.battery.BatteryService";
 const HEALTH_SVC: &str = "/services.vehiclestates.health.HealthService";
+const ODOMETER_SVC: &str = "/services.vehiclestates.odometer.OdometerService";
 const PRIVACY_SVC: &str = "/userServices.PrivacySettings";
 
 #[derive(Debug)]
@@ -104,6 +105,10 @@ pub struct Battery {
     pub minutes_to_full: Option<i64>,
     pub power_watts: Option<i64>,
     pub updated_unix: Option<i64>,
+    /// Car-computed average consumption, kWh/100 km.
+    pub avg_consumption: Option<f64>,
+    /// Car-computed average consumption since the last charge, kWh/100 km.
+    pub avg_since_charge: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +127,7 @@ pub struct Health {
 pub struct Vitals {
     pub battery: Option<Battery>,
     pub health: Option<Health>,
+    pub odometer_km: Option<f64>,
 }
 
 pub struct Session {
@@ -336,6 +342,8 @@ impl Session {
             charging_status: b.int(7),
             power_watts: b.int(10),
             updated_unix: b.msg(1).and_then(|t| t.int(1)),
+            avg_consumption: b.f64(3).filter(|v| *v > 0.0),
+            avg_since_charge: b.f64(13).filter(|v| *v > 0.0),
         }))
     }
 
@@ -362,8 +370,20 @@ impl Session {
     }
 
     /// Battery + health together. One failing doesn't hide the other.
+    /// Odometer in km (the server sends metres).
+    pub async fn odometer_km(&self, tokens: &Tokens, vin: &str) -> Result<Option<f64>, Error> {
+        let req = proto::encode_strings(&[(2, vin)]);
+        let Some(data) = self.grpc_first(tokens, vin, &format!("{ODOMETER_SVC}/GetOdometer"), req).await? else {
+            return Ok(None);
+        };
+        Ok(proto::decode(&data).msg(3).and_then(|o| o.int(2)).filter(|m| *m > 0).map(|m| m as f64 / 1000.0))
+    }
+
     pub async fn vitals(&self, tokens: &Tokens, vin: &str) -> Result<Vitals, Error> {
-        let (b, h) = tokio::join!(self.battery(tokens, vin), self.health(tokens, vin));
+        let (b, h, o) = tokio::join!(self.battery(tokens, vin), self.health(tokens, vin), self.odometer_km(tokens, vin));
+        if let Err(e) = &o {
+            log::warn!("odometer: {e}");
+        }
         if let (Err(eb), Err(eh)) = (&b, &h) {
             return Err(Error::Api(format!("{eb} | {eh}")));
         }
@@ -373,6 +393,6 @@ impl Session {
         if let Err(e) = &h {
             log::warn!("health: {e}");
         }
-        Ok(Vitals { battery: b.ok().flatten(), health: h.ok().flatten() })
+        Ok(Vitals { battery: b.ok().flatten(), health: h.ok().flatten(), odometer_km: o.ok().flatten() })
     }
 }

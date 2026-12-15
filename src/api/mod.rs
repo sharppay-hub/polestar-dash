@@ -22,6 +22,7 @@ const APP_UA: &str = "PolestarApp/5.11.0b1111 Android/14";
 
 const BATTERY_SVC: &str = "/services.vehiclestates.battery.BatteryService";
 const HEALTH_SVC: &str = "/services.vehiclestates.health.HealthService";
+const PRIVACY_SVC: &str = "/userServices.PrivacySettings";
 
 #[derive(Debug)]
 pub enum Error {
@@ -220,6 +221,11 @@ impl Session {
 
     /// One gRPC call over HTTP/2. Returns the first response message.
     async fn grpc_first(&self, tokens: &Tokens, vin: &str, method: &str, msg: Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.grpc_call(tokens, vin, method, msg, 1).await?.into_iter().next())
+    }
+
+    /// Reads up to `max` messages; stops early when the server goes quiet for 2 s.
+    async fn grpc_call(&self, tokens: &Tokens, vin: &str, method: &str, msg: Vec<u8>, max: usize) -> Result<Vec<Vec<u8>>, Error> {
         let mut body = Vec::with_capacity(msg.len() + 5);
         body.push(0); // not compressed
         body.extend_from_slice(&(msg.len() as u32).to_be_bytes());
@@ -255,26 +261,61 @@ impl Session {
             return Err(Error::Api(format!("{name}: HTTP {}", r.status())));
         }
 
-        // Read until one complete length-prefixed message is buffered.
-        // Streaming methods stay open, so we stop after the first message.
+        // Split the body into length-prefixed messages. Streaming methods stay
+        // open, so stop after `max` messages, 12 s total, or 2 s of silence.
         let mut buf: Vec<u8> = Vec::new();
-        let read = async {
-            loop {
-                if buf.len() >= 5 {
-                    let len = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
-                    if buf.len() >= 5 + len {
-                        return Ok::<_, Error>(Some(buf[5..5 + len].to_vec()));
-                    }
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            while buf.len() >= 5 {
+                let len = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
+                if buf.len() < 5 + len {
+                    break;
                 }
-                match r.chunk().await? {
-                    Some(c) => buf.extend_from_slice(&c),
-                    None => return Ok(None),
+                out.push(buf[5..5 + len].to_vec());
+                buf.drain(..5 + len);
+            }
+            if out.len() >= max {
+                break;
+            }
+            let idle = if out.is_empty() { Duration::from_secs(12) } else { Duration::from_secs(2) };
+            let wait = idle.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            match tokio::time::timeout(wait, r.chunk()).await {
+                Ok(Ok(Some(c))) => buf.extend_from_slice(&c),
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(e)) => {
+                    if out.is_empty() {
+                        return Err(e.into());
+                    }
+                    break;
                 }
             }
-        };
-        match tokio::time::timeout(Duration::from_secs(12), read).await {
-            Ok(res) => res,
-            Err(_) => Ok(None),
+        }
+        out.truncate(max);
+        Ok(out)
+    }
+
+    /// The car's data-sharing privacy toggles, as text, e.g. "car data sharing: OFF".
+    pub async fn privacy_summary(&self, tokens: &Tokens, vin: &str) -> String {
+        let req = proto::encode_strings(&[(1, vin)]);
+        match self.grpc_call(tokens, vin, &format!("{PRIVACY_SVC}/GetPrivacySettingsV2Stream"), req, 10).await {
+            Ok(msgs) if !msgs.is_empty() => msgs
+                .iter()
+                .map(|m| {
+                    let f = proto::decode(m);
+                    let name = match f.int(1) {
+                        Some(1) => "privacy mode",
+                        Some(2) => "location sharing",
+                        Some(3) => "car data sharing",
+                        _ => "other setting",
+                    };
+                    // proto3 omits false, so a missing field means OFF.
+                    format!("{name}: {}", if f.int(3) == Some(1) { "ON" } else { "OFF" })
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Ok(_) => "privacy settings: none returned".into(),
+            Err(e) => format!("privacy settings unreadable ({e})"),
         }
     }
 

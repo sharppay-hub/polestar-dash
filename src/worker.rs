@@ -1,14 +1,18 @@
 //! Background thread that owns the network session and tokens.
 //! The UI sends `Command`s and receives `Event`s; it never blocks.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::api::{self, auth, Error, Session, Tokens, Vehicle, Vitals};
 
 /// How often the dashboard refreshes by itself while the app is open.
 const AUTO_REFRESH: Duration = Duration::from_secs(10 * 60);
+/// Longest any one sign-in or update may take before we give up and say where it stuck.
+const OP_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub enum Command {
     Login { email: String, password: String },
@@ -30,6 +34,15 @@ struct Worker {
     vehicle: Option<Vehicle>,
     tx: Sender<Event>,
     repaint: Box<dyn Fn() + Send>,
+    /// Last progress message, so a timeout or crash can say where it happened.
+    step: Arc<Mutex<String>>,
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown error".into())
 }
 
 pub fn spawn(store_dir: PathBuf, tx: Sender<Event>, rx: Receiver<Command>, repaint: Box<dyn Fn() + Send>) {
@@ -43,12 +56,13 @@ pub fn spawn(store_dir: PathBuf, tx: Sender<Event>, rx: Receiver<Command>, repai
             vehicle: None,
             tx,
             repaint,
+            step: Arc::new(Mutex::new(String::new())),
         };
         w.tokens = w.load();
         if std::env::var_os("POLESTAR_DEMO").is_some() {
             w.send(demo());
         } else if w.tokens.is_some() {
-            rt.block_on(w.refresh());
+            w.run(&rt, Command::Refresh);
         } else {
             w.send(Event::NeedLogin(None));
         }
@@ -64,16 +78,50 @@ pub fn spawn(store_dir: PathBuf, tx: Sender<Event>, rx: Receiver<Command>, repai
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            match cmd {
-                Command::Login { email, password } => rt.block_on(w.login(&email, &password)),
-                Command::Refresh => rt.block_on(w.refresh()),
-                Command::Logout => w.logout(None),
-            }
+            w.run(&rt, cmd);
         }
     });
 }
 
 impl Worker {
+    /// Runs one command with a time limit and crash guard, so the UI never spins forever.
+    fn run(&mut self, rt: &tokio::runtime::Runtime, cmd: Command) {
+        let is_login = matches!(cmd, Command::Login { .. });
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let work = async {
+                    match cmd {
+                        Command::Login { email, password } => self.login(&email, &password).await,
+                        Command::Refresh => self.refresh().await,
+                        Command::Logout => self.logout(None),
+                    }
+                };
+                tokio::time::timeout(OP_TIMEOUT, work).await.is_ok()
+            })
+        }));
+        let step = self.step.lock().map(|s| s.clone()).unwrap_or_default();
+        let problem = match result {
+            Ok(true) => return,
+            Ok(false) => format!("Timed out after {}s at step: {step}", OP_TIMEOUT.as_secs()),
+            Err(p) => format!("App error at step: {step} ({})", panic_text(p)),
+        };
+        log::error!("{problem}");
+        self.session = None;
+        if is_login || self.tokens.is_none() {
+            self.send(Event::NeedLogin(Some(problem)));
+        } else {
+            self.send(Event::Error(problem));
+        }
+    }
+
+    fn busy(&self, msg: &str) {
+        if let Ok(mut s) = self.step.lock() {
+            *s = msg.trim_end_matches('…').to_string();
+        }
+        log::info!("{msg}");
+        self.send(Event::Busy(msg.into()));
+    }
+
     fn send(&self, e: Event) {
         let _ = self.tx.send(e);
         (self.repaint)();
@@ -100,7 +148,7 @@ impl Worker {
     }
 
     async fn login(&mut self, email: &str, password: &str) {
-        self.send(Event::Busy("Signing in to Polestar ID…".into()));
+        self.busy("Signing in to Polestar ID…");
         match auth::login(email, password).await {
             Ok(t) => {
                 // Only tokens are stored, never the password.
@@ -108,7 +156,7 @@ impl Worker {
                 self.save();
                 self.refresh().await;
             }
-            Err(e) => self.send(Event::NeedLogin(Some(e.to_string()))),
+            Err(e) => self.send(Event::NeedLogin(Some(format!("Sign-in failed: {e}")))),
         }
     }
 
@@ -127,10 +175,12 @@ impl Worker {
     async fn fetch(&mut self) -> Result<(), Error> {
         let t = self.valid_tokens().await?;
         if self.session.is_none() {
+            self.busy("Finding your car's data server…");
             self.session = Some(Session::connect(&t).await?);
         }
         let s = self.session.as_ref().unwrap();
         if self.vehicle.is_none() {
+            self.busy("Loading the cars on your account…");
             let cars = s.vehicles(&t).await?;
             // Prefer a Polestar 3 if the account has several cars.
             let car = cars
@@ -142,6 +192,8 @@ impl Worker {
             self.vehicle = Some(car);
         }
         let v = self.vehicle.clone().unwrap();
+        self.busy("Reading battery and tires…");
+        let s = self.session.as_ref().unwrap();
         let vitals = s.vitals(&t, &v.vin).await?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         self.send(Event::Data { vehicle: v, vitals, fetched_unix: now });
@@ -149,7 +201,7 @@ impl Worker {
     }
 
     async fn refresh(&mut self) {
-        self.send(Event::Busy("Updating…".into()));
+        self.busy("Updating…");
         match self.fetch().await {
             Ok(()) => {}
             Err(Error::NeedLogin) => {
@@ -168,7 +220,8 @@ impl Worker {
             }
             Err(e) => {
                 self.session = None; // reconnect next time
-                self.send(Event::Error(e.to_string()));
+                let step = self.step.lock().map(|s| s.clone()).unwrap_or_default();
+                self.send(Event::Error(format!("{e} (at step: {step})")));
             }
         }
     }
